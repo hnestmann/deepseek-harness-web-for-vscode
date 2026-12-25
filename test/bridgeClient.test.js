@@ -19,7 +19,7 @@ const SCRIPT = require("node:fs").readFileSync(
 );
 
 /** Install browser globals, run the bridge script, return a probe handle. */
-function loadBridge(bridgeInit, preWindow) {
+function loadBridge(bridgeInit, preWindow, opts = {}) {
   const posted = [];
   const nativeFetchCalls = [];
   const listeners = {};
@@ -47,7 +47,8 @@ function loadBridge(bridgeInit, preWindow) {
     },
   };
   const acquireVsCodeApi = () => ({ postMessage: (msg) => posted.push(msg) });
-  const location = { href: WEBVIEW_ORIGIN + "/", origin: WEBVIEW_ORIGIN };
+  const location = { href: opts.href || WEBVIEW_ORIGIN + "/", origin: WEBVIEW_ORIGIN };
+  const document = { baseURI: opts.baseURI || WEBVIEW_ORIGIN + "/" };
   // Node ≥21 exposes a read-only global navigator; the bridge only adds a
   // `clipboard` property to it, which is allowed.
   const navigator = globalThis.navigator;
@@ -57,6 +58,7 @@ function loadBridge(bridgeInit, preWindow) {
 
   globalThis.window = window;
   globalThis.location = location;
+  globalThis.document = document;
   globalThis.acquireVsCodeApi = acquireVsCodeApi;
   if (bridgeInit) window.__DSH_BRIDGE__ = bridgeInit;
 
@@ -64,6 +66,7 @@ function loadBridge(bridgeInit, preWindow) {
   const run = new Function(
     "window",
     "location",
+    "document",
     "navigator",
     "acquireVsCodeApi",
     "URL",
@@ -72,9 +75,9 @@ function loadBridge(bridgeInit, preWindow) {
     "DOMException",
     SCRIPT
   );
-  run(window, location, navigator, acquireVsCodeApi, URL, Headers, Response, DOMException);
+  run(window, location, document, navigator, acquireVsCodeApi, URL, Headers, Response, DOMException);
 
-  return { posted, nativeFetchCalls, window, listeners };
+  return { posted, nativeFetchCalls, window, listeners, document };
 }
 
 test("fetch with a URL object relays the correct path (regression: /undefined)", async () => {
@@ -108,6 +111,17 @@ test("fetch with a string input relays too", () => {
   assert.equal(h.posted[0].url, "/api/session.list");
 });
 
+test("relative URLs resolve against document.baseURI, not the page path", () => {
+  // DSH's injected <base href="/"> must win over the webview page path, or a
+  // relative api/... request becomes /panel/api/... and the bridge misses it.
+  const h = loadBridge(undefined, undefined, {
+    href: WEBVIEW_ORIGIN + "/panel/index.html",
+    baseURI: WEBVIEW_ORIGIN + "/",
+  });
+  h.window.fetch("api/session.list", { method: "POST", body: "{}" });
+  assert.equal(h.posted[0].url, "/api/session.list");
+});
+
 test("cross-origin fetches (blob/data) fall through to native fetch", async () => {
   const h = loadBridge();
   const res = await h.window.fetch("blob:http://x/abc", {});
@@ -128,6 +142,41 @@ test("WebSocket shim relays ws-open with the path", () => {
   h.listeners.message.forEach((fn) => fn({ data: { type: "ws-open-res", id: h.posted[0].id, ok: true } }));
   assert.equal(ws.readyState, h.window.WebSocket.OPEN);
   assert.equal(opened.length, 1);
+});
+
+test("WebSocket shim resolves relative URLs against document.baseURI", () => {
+  const h = loadBridge(undefined, undefined, {
+    href: WEBVIEW_ORIGIN + "/panel/index.html",
+    baseURI: WEBVIEW_ORIGIN + "/",
+  });
+  new h.window.WebSocket("api/events.mux");
+  assert.equal(h.posted[0].type, "ws-open");
+  assert.equal(h.posted[0].path, "/api/events.mux");
+});
+
+test("addEventListener supports { once: true }", () => {
+  const h = loadBridge();
+  const ws = new h.window.WebSocket(WEBVIEW_ORIGIN + "/api/events.mux");
+  let opens = 0;
+  ws.addEventListener("open", () => opens++, { once: true });
+  const message = { data: { type: "ws-open-res", id: h.posted[0].id, ok: true } };
+  h.listeners.message.forEach((fn) => fn(message));
+  h.listeners.message.forEach((fn) => fn(message));
+  assert.equal(opens, 1);
+});
+
+test("failed relayed WebSocket open fires error and close instead of open", () => {
+  const h = loadBridge();
+  const ws = new h.window.WebSocket(WEBVIEW_ORIGIN + "/api/events.mux");
+  const events = [];
+  ws.addEventListener("open", () => events.push("open"));
+  ws.addEventListener("error", () => events.push("error"));
+  ws.addEventListener("close", (e) => events.push(`close:${e.code}`));
+  h.listeners.message.forEach((fn) =>
+    fn({ data: { type: "ws-open-res", id: h.posted[0].id, ok: false } })
+  );
+  assert.equal(ws.readyState, h.window.WebSocket.CLOSED);
+  assert.deepEqual(events, ["error", "close:1006"]);
 });
 
 test("clipboard shim relays writeText and resolves clipboard-res", async () => {

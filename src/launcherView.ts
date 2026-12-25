@@ -4,7 +4,7 @@
 // dot, primary/secondary button hierarchy, focus-visible, workspace context.
 import * as vscode from "vscode";
 import { DshServerManager, type ServerInfo, type ServerState } from "./serverManager.js";
-import { workspaceRoot } from "./commands.js";
+import { startServer, workspaceRoot } from "./commands.js";
 import { t, langCode } from "./i18n.js";
 import { sessionTitleOf } from "./workspaceTracker.js";
 import { upgradeInfo, type UpgradeChannel } from "./versionCheckService.js";
@@ -464,7 +464,7 @@ export class DshLauncherView implements vscode.WebviewViewProvider {
         });
         this.postWorkspace();
       } else if (m.type === "start") {
-        void this.manager.start({ cwd: workspaceRoot() }).catch(() => {
+        void startServer(this.manager, { cwd: workspaceRoot() }).catch(() => {
           /* state machine drives the launcher */
         });
       } else if (m.type === "stop") {
@@ -516,7 +516,7 @@ export class DshLauncherView implements vscode.WebviewViewProvider {
     // idempotent (already-running returns the URL), so this is safe on repeat
     // clicks; failures surface through the state machine into the launcher.
     if (!this.manager.isRunning && this.manager.state !== "starting") {
-      void this.manager.start({ cwd: workspaceRoot() }).catch(() => {
+      void startServer(this.manager, { cwd: workspaceRoot() }).catch(() => {
         /* state machine drives the launcher */
       });
     }

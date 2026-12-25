@@ -7,8 +7,29 @@ const http = require("node:http");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const crypto = require("node:crypto");
 
 const { assembleDocument, extractRev, rewriteBootPluginUrls, rewriteBootPluginPreloads } = require("../out/documentAssembly.js");
+
+/** Mirror of documentAssembly's deterministic cache-path mapping. */
+function cachePathFor(clean) {
+  const sep = clean.search(/[?#]/);
+  const pathOnly = sep === -1 ? clean : clean.slice(0, sep);
+  if (sep === -1) return pathOnly;
+  let ext = path.posix.extname(pathOnly);
+  if (!ext) {
+    if (clean.includes("/client.js")) ext = ".js";
+    else if (clean.includes(".css")) ext = ".css";
+    else ext = ".bin";
+  }
+  const digest = crypto.createHash("sha1").update(clean).digest("hex");
+  return (pathOnly.startsWith("plugins/") ? "plugins/" : "_query/") + digest + ext;
+}
+
+/** Expected local webview URI for a logical URL. */
+function localUri(dist, clean) {
+  return `vscode-webview-resource://test${path.join(dist, cachePathFor(clean))}`;
+}
 
 /** Serve a small fake DSH dist; returns { url, stop, requestCount }. */
 function serveDist(t) {
@@ -19,8 +40,12 @@ function serveDist(t) {
     ["/assets/app-e5f6.css", `@font-face{font-family:KaTeX;src:url(/assets/fonts/ka.woff2) format("woff2")}`],
     ["/assets/fonts/ka.woff2", Buffer.from([0, 1, 2, 3])],
     ["/assets/langs/ts.js", "lang-content"],
-    ["/manifest.webmanifest", `{"name":"x"}`],
+    ["/assets/icon.png", Buffer.from([0x89, 0x50, 0x4e, 0x47])],
+    ["/manifest.webmanifest", `{"name":"x","icons":[{"src":"/assets/icon.png"}]}`],
     ["/favicon.svg", "<svg/>"],
+    ["/plugins/@deepseek-ai/dsh-client-modules/client.js?rev=m1", "module-preload"],
+    ["/plugins/@deepseek-ai/dsh-client-runtime/client.js?rev=r1", "runtime"],
+    ["/plugins/p1/client.js?rev=1", "plugin"],
   ]);
   let requestCount = 0;
   const server = http.createServer((req, res) => {
@@ -110,10 +135,14 @@ test("assembleDocument downloads the tree and rewrites the document", async (t) 
     "assets/app-e5f6.css",
     "assets/fonts/ka.woff2",
     "assets/langs/ts.js",
+    "assets/icon.png",
+    cachePathFor("plugins/@deepseek-ai/dsh-client-modules/client.js?rev=m1"),
+    cachePathFor("plugins/@deepseek-ai/dsh-client-runtime/client.js?rev=r1"),
+    cachePathFor("plugins/p1/client.js?rev=1"),
   ]) {
     assert.ok(fs.existsSync(path.join(dist, f)), `missing ${f}`);
   }
-  assert.equal(fs.readFileSync(path.join(dist, "rev.txt"), "utf8"), "rev123");
+  assert.equal(fs.readFileSync(path.join(dist, "rev.txt"), "utf8"), "dsh03-v2:rev123");
   assert.equal(downloaded, true);
   assert.equal(distRev, "rev123");
 
@@ -122,23 +151,32 @@ test("assembleDocument downloads the tree and rewrites the document", async (t) 
   assert.ok(html.includes('href="vscode-webview-resource://test' + path.join(dist, "assets", "vendor-c3d4.js") + '"'));
   assert.ok(html.includes('href="vscode-webview-resource://test' + path.join(dist, "assets", "app-e5f6.css") + '"'));
 
-  // 3. plugin bundle url is absolute against the server.
-  assert.ok(html.includes(`"url":"${server.url}/plugins/p1/client.js?rev=1"`));
+  // 3. plugin bundle url is cached locally and rewritten in the boot manifest.
+  assert.ok(html.includes(`"url":"${localUri(dist, "plugins/p1/client.js?rev=1")}"`));
 
-  // 3.5. boot-manifest preload script tags are absolute too (rc.8+ boot protocol).
-  assert.ok(html.includes(`src="${server.url}/plugins/@deepseek-ai/dsh-client-modules/client.js?rev=m1"`));
-  assert.ok(html.includes(`src="${server.url}/plugins/@deepseek-ai/dsh-client-runtime/client.js?rev=r1"`));
+  // 3.5. boot-manifest preload script tags are local too (rc.8+ boot protocol).
+  assert.ok(
+    html.includes(`src="${localUri(dist, "plugins/@deepseek-ai/dsh-client-modules/client.js?rev=m1")}"`)
+  );
+  assert.ok(
+    html.includes(`src="${localUri(dist, "plugins/@deepseek-ai/dsh-client-runtime/client.js?rev=r1")}"`)
+  );
   assert.ok(!html.includes('src="/plugins/'), "no relative /plugins/ src may remain");
+  assert.ok(!html.includes(`src="${server.url}/plugins/`), "plugin preloads must not hit the loopback server");
 
-  // 4. server statics (manifest/favicon) point at the server.
-  assert.ok(html.includes(`href="${server.url}/manifest.webmanifest"`));
-  assert.ok(html.includes(`href="${server.url}/favicon.svg"`));
+  // 4. server statics (manifest/favicon) are part of the local cache too.
+  assert.ok(html.includes(`href="${localUri(dist, "manifest.webmanifest")}"`));
+  assert.ok(html.includes(`href="${localUri(dist, "favicon.svg")}"`));
+  const manifest = JSON.parse(fs.readFileSync(path.join(dist, "manifest.webmanifest"), "utf8"));
+  assert.ok(manifest.icons[0].src.includes(path.join(dist, "assets", "icon.png")));
 
   // 5. bridge + CSP injected.
   assert.ok(html.includes("__DSH_BRIDGE__"));
   assert.ok(html.includes("console.log('bridge');"));
   assert.ok(html.includes('Content-Security-Policy'));
   assert.ok(html.includes("connect-src 'none'"));
+  const baseTags = [...html.matchAll(/<base\b[^>]*>/gi)].map((m) => m[0]);
+  assert.deepEqual(baseTags, ['<base href="/">'], "exactly one root base tag is injected");
 
   // 6. CSS was rewritten to reference the local font.
   const css = fs.readFileSync(path.join(dist, "assets/app-e5f6.css"), "utf8");
@@ -214,7 +252,9 @@ test("assembleDocument injects the bridge before the DSH plugin preloads", async
   });
 
   const bridgePos = html.indexOf("bridge-marker");
-  const preloadPos = html.indexOf('src="' + server.url + '/plugins/');
+  const preloadPos = html.indexOf(
+    'src="' + localUri(dist, "plugins/@deepseek-ai/dsh-client-modules/client.js?rev=m1") + '"'
+  );
   assert.ok(bridgePos !== -1, "bridge script missing");
   assert.ok(preloadPos !== -1, "plugin preload missing");
   assert.ok(
@@ -255,6 +295,9 @@ function serveDist012(t, { requireCookie } = {}) {
     ["/assets/langs/ts-DIP.js", "lang-content"],
     ["/manifest.webmanifest", `{"name":"x"}`],
     ["/favicon.svg", "<svg/>"],
+    ["/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=cddf5581d5d5", "module-preload"],
+    ["/plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=1", "gateway-entry"],
+    ["/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=2", "bootstrap-batch"],
   ]);
   const cookieSeen = [];
   const server = http.createServer((req, res) => {
@@ -309,6 +352,9 @@ test("assembleDocument handles the 0.1.2 relative ./assets layout + batches", as
     "assets/index-bk.css",
     "assets/fonts/ka.woff2",
     "assets/langs/ts-DIP.js",
+    cachePathFor("plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=cddf5581d5d5"),
+    cachePathFor("plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=1"),
+    cachePathFor("plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=2"),
   ]) {
     assert.ok(fs.existsSync(path.join(dist, f)), `missing ${f}`);
   }
@@ -318,19 +364,35 @@ test("assembleDocument handles the 0.1.2 relative ./assets layout + batches", as
   assert.ok(html.includes('href="vscode-webview-resource://test' + path.join(dist, "assets", "vendor-CJJK.js") + '"'), "modulepreload not rewritten");
   assert.ok(html.includes('href="vscode-webview-resource://test' + path.join(dist, "assets", "vendor-BN.css") + '"'), "css link not rewritten");
 
-  // 3. Boot entries AND the 0.1.2 batches[].url are absolutized.
-  assert.ok(html.includes(`"url":"${server.url}/plugins/??@deepseek-ai/dsh-api-gateway/client.js&amp;rev=1"`), "entry url not absolutized");
-  assert.ok(html.includes(`"url":"${server.url}/plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=2"`), "batch url not absolutized");
+  // 3. Boot entries AND the 0.1.2 batches[].url are cached locally.
+  assert.ok(
+    html.includes(`"url":"${localUri(dist, "plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=1")}"`),
+    "entry url not localized"
+  );
+  assert.ok(
+    html.includes(`"url":"${localUri(dist, "plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=2")}"`),
+    "batch url not localized"
+  );
 
-  // 4. Plugin preloads (incl. the "/plugins/??" mux form) are absolute.
-  assert.ok(html.includes(`src="${server.url}/plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=cddf5581d5d5"`), "mux preload not absolutized");
+  // 4. Plugin preloads (incl. the "/plugins/??" mux form) are local.
+  assert.ok(
+    html.includes(
+      `src="${localUri(dist, "plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=cddf5581d5d5")}"`
+    ),
+    "mux preload not localized"
+  );
   assert.ok(!html.includes('src="/plugins/'), "no relative /plugins/ src may remain");
+  assert.ok(!html.includes(`src="${server.url}/plugins/`), "no plugin preload may hit the loopback server");
 
-  // 5. ./manifest.webmanifest and ./favicon.svg point at the server.
-  assert.ok(html.includes(`href="${server.url}/manifest.webmanifest"`));
-  assert.ok(html.includes(`href="${server.url}/favicon.svg"`));
+  // 5. ./manifest.webmanifest and ./favicon.svg are cached locally.
+  assert.ok(html.includes(`href="${localUri(dist, "manifest.webmanifest")}"`));
+  assert.ok(html.includes(`href="${localUri(dist, "favicon.svg")}"`));
 
-  // 6. CSS url(./fonts/...) was rewritten to the local font (relative ref).
+  // 6. The dist's own <base href="/"> is replaced by exactly one root base.
+  const baseTags = [...html.matchAll(/<base\b[^>]*>/gi)].map((m) => m[0]);
+  assert.deepEqual(baseTags, ['<base href="/">']);
+
+  // 7. CSS url(./fonts/...) was rewritten to the local font (relative ref).
   const css = fs.readFileSync(path.join(dist, "assets/vendor-BN.css"), "utf8");
   assert.ok(css.includes(`url(vscode-webview-resource://test${path.join(dist, "assets", "fonts", "ka.woff2")})`));
 });
@@ -352,9 +414,12 @@ test("assembleDocument sends the browser-session cookie on every server fetch", 
   const seen = server.cookieSeen;
   assert.ok(seen.length >= 2, `expected index + asset fetches, saw ${seen.length}`);
   for (const req of seen) {
-    assert.ok(req.url === "/" || req.url.startsWith("/assets/"), `unexpected fetch ${req.url}`);
     assert.equal(req.cookie, "dsh-auth-test=v1.sig", `cookie missing on ${req.url}`);
   }
+  const fetched = new Set(seen.map((req) => req.url));
+  assert.ok(fetched.has("/"), "index missing");
+  assert.ok([...fetched].some((url) => url.startsWith("/assets/")), "asset fetch missing");
+  assert.ok([...fetched].some((url) => url.startsWith("/plugins/")), "plugin fetch missing");
 });
 
 // --- dsh 0.1.7-rc.1: <base>-relative plugin URLs ---------------------------
@@ -372,6 +437,11 @@ function serveDist017(t) {
     ["/manifest.webmanifest", `{"name":"x"}`],
     ["/favicon.svg", "<svg/>"],
     ["/favicon-dark.svg", "<svg/>"],
+    ["/plugins/??@deepseek-ai/dsh-client-ui-open-in-app/client.js,@deepseek-ai/dsh-api-gateway/client.js&rev=aaa", "open-in-app"],
+    ["/plugins/??@deepseek-ai/dsh-api-workspace-controller/client.js&rev=bbb", "workspace-controller"],
+    ["/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=acaba2ea6b67", "bootstrap-loader"],
+    ["/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=2", "bootstrap-batch"],
+    ["/plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=3", "application-batch"],
   ]);
   const server = http.createServer((req, res) => {
     const body = files.get(req.url);
@@ -412,18 +482,42 @@ test("assembleDocument handles the 0.1.7 <base>-relative plugins/ layout", async
   );
   assert.deepEqual(relative.map((m) => m[1]), [], "base-relative plugin refs left");
 
-  // 2. Preloads + the bootstrap loader are absolutized against the server.
-  assert.ok(html.includes(`href="${server.url}/plugins/??@deepseek-ai/dsh-client-ui-open-in-app/client.js,@deepseek-ai/dsh-api-gateway/client.js&amp;rev=aaa"`));
-  assert.ok(html.includes(`src="${server.url}/plugins/??@deepseek-ai/dsh-client-modules/client.js&amp;rev=acaba2ea6b67"`), "bootstrap loader not absolutized");
+  // 2. Preloads + the bootstrap loader are cached locally.
+  assert.ok(
+    html.includes(
+      `href="${localUri(
+        dist,
+        "plugins/??@deepseek-ai/dsh-client-ui-open-in-app/client.js,@deepseek-ai/dsh-api-gateway/client.js&rev=aaa"
+      )}"`
+    )
+  );
+  assert.ok(
+    html.includes(
+      `src="${localUri(dist, "plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=acaba2ea6b67")}"`
+    ),
+    "bootstrap loader not localized"
+  );
 
   // 3. Boot entries and BOTH application batches (0.1.7 splits them) too.
-  assert.ok(html.includes(`"url":"${server.url}/plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=1"`));
-  assert.ok(html.includes(`"url":"${server.url}/plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=2"`));
-  assert.ok(html.includes(`"url":"${server.url}/plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=3"`));
+  //    Entry "p" belongs to the application batch, so it maps to that batch.
+  assert.ok(
+    html.includes(
+      `"url":"${localUri(dist, "plugins/??@deepseek-ai/dsh-api-gateway/client.js&rev=3")}"`
+    )
+  );
+  assert.ok(
+    html.includes(
+      `"url":"${localUri(dist, "plugins/??@deepseek-ai/dsh-client-modules/client.js&rev=2")}"`
+    )
+  );
   const bootRelative = [...html.matchAll(/"url":"((?:\.\/)?\/?plugins\/[^"]*)"/g)];
   assert.deepEqual(bootRelative.map((m) => m[1]), [], "boot JSON still has relative plugin urls");
 
-  // 4. Both favicons (0.1.7 added a dark one) point at the server.
-  assert.ok(html.includes(`href="${server.url}/favicon-dark.svg"`));
-  assert.ok(html.includes(`href="${server.url}/favicon.svg"`));
+  // 4. Both favicons (0.1.7 added a dark one) are cached locally.
+  assert.ok(html.includes(`href="${localUri(dist, "favicon-dark.svg")}"`));
+  assert.ok(html.includes(`href="${localUri(dist, "favicon.svg")}"`));
+
+  // 5. The dist's <base href="./"> is replaced by one root base.
+  const baseTags = [...html.matchAll(/<base\b[^>]*>/gi)].map((m) => m[0]);
+  assert.deepEqual(baseTags, ['<base href="/">']);
 });

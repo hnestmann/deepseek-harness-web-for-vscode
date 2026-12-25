@@ -66,6 +66,33 @@ test("relayHttp attaches the dsh 0.1.2 browser-session cookie", async (t) => {
   assert.equal(seenCookie, "dsh-auth-test=v1.sig");
 });
 
+test("relayHttp host cookie overrides a webview-supplied Cookie header", async (t) => {
+  let seenCookie;
+  const server = http.createServer((req, res) => {
+    seenCookie = req.headers.cookie;
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const out = await relayHttp(
+    `http://127.0.0.1:${port}`,
+    {
+      type: "http",
+      id: 1,
+      method: "GET",
+      url: "/api/x",
+      headers: { Cookie: "stale=1", "content-type": "application/json" },
+    },
+    fetch,
+    "dsh-auth-test=v1.sig"
+  );
+  assert.equal(out.status, 200);
+  assert.equal(seenCookie, "dsh-auth-test=v1.sig");
+});
+
 test("WsRelay carries the browser-session cookie on the upgrade (0.1.2 auth)", async (t) => {
   let seenCookie;
   const wss = new WebSocketServer({ host: "127.0.0.1", port: 0 });

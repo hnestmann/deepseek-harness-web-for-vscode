@@ -6,7 +6,7 @@
 // session list + rename in the launcher, reload restore of open panels.
 import * as vscode from "vscode";
 import { DshServerManager } from "./serverManager.js";
-import { registerCommands, workspaceRoot } from "./commands.js";
+import { registerCommands, startServer, workspaceRoot } from "./commands.js";
 import { DshPanel } from "./dshPanel.js";
 import { SessionPanelManager, VIEW_COLUMN_ACTIVE } from "./sessionPanels.js";
 import { DshLauncherView } from "./launcherView.js";
@@ -101,7 +101,7 @@ export function activate(context: vscode.ExtensionContext): void {
   // without manual action (A2 continuity). A different workspace has no
   // record → cold start, user opens explicitly.
   if (autoRestart) {
-    manager.start({ cwd: workspaceRoot() }).catch(() => {
+    startServer(manager, { cwd: workspaceRoot() }).catch(() => {
       /* state machine drives the UI */
     });
   }

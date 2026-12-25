@@ -8,7 +8,15 @@
 // imports ("./vendor-*.js", "./langs/*.js") and the CSS references KaTeX fonts —
 // cross-origin module/font loading needs CORS, which the DSH server does not
 // send. Serving the tree via webview.asWebviewUri makes everything same-origin.
+//
+// code-server / proxied hosts need one more guarantee: the webview cannot reach
+// the loopback DSH server directly, and its plugin batches/manifests are served
+// from that server too. Every resource referenced by the index or boot manifest
+// is therefore cached locally (query-form plugin batches are hashed) and the
+// document is pinned to <base href="/"> so the client's relative API/WebSocket
+// URLs stay root-relative and are relayed by the bridge.
 
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -47,29 +55,162 @@ export interface Assembled {
 // <base href="/"> and references its own assets RELATIVELY ("./assets/...",
 // "./manifest.webmanifest", CSS url("./fonts/...")). Older dists used the
 // absolute "/assets/..." forms. Every matcher below accepts both.
-const ASSET_REF_RE = /(src|href)="((?:\.\/)?\/?assets\/[^"]+)"/g;
 const CSS_URL_RE = /url\(\s*["']?([^)"']+)["']?\s*\)/g;
-const SHELL_IMPORT_RE = /\.\/((?:vendor|langs)\/[A-Za-z0-9_.-]+\.js)/g;
 // Boot manifest injection changed shape between rc.8 (`window.__DSH_BOOT__ =`)
-// and 0.1.1-rc.2 (`globalThis["__DSH_BOOT__"] =`). Match either prefix; the
-// capture runs to the closing `</script>`.
-const BOOT_RE = /(?:window\.__DSH_BOOT__|globalThis\["__DSH_BOOT__"\])\s*=\s*(\{.*?\})<\/script>/s;
+// and 0.1.1-rc.2 (`globalThis["__DSH_BOOT__"] =`); 0.3 also emits
+// `globalThis.__DSH_BOOT__ =`. Match all prefixes; the capture runs to the
+// closing `</script>`.
+const BOOT_RE =
+  /(?:window\.__DSH_BOOT__|globalThis(?:\.__DSH_BOOT__|\[\s*["']__DSH_BOOT__["']\s*\]))\s*=\s*(\{.*?\})\s*<\/script>/s;
 const REV_RE = /"rev"\s*:\s*"([^"]+)"/;
-// Server statics: manifest + favicon(s) are referenced relative to <base>.
-// 0.1.7-rc.1 added a separate dark favicon, hence the optional suffix.
-const SERVER_STATIC_RE = /(src|href)="(?:\.\/)?\/?(manifest\.webmanifest|favicon(?:-[a-z]+)?\.svg)"/g;
-// DSH boot-manifest preloads: injectBootManifest (dsh-client-modules >= rc.8)
-// emits blocking <script src="/plugins/..."> tags for @deepseek-ai/dsh-client-modules
-// and @deepseek-ai/dsh-client-runtime before window.__DSH_BOOT__. They are
-// classic scripts (cross-origin OK, spike F2/F14) but must be absolute like
-// the JSON entries, or the webview resolves them against vscode-webview://
-// and the module-system queue never receives the client-modules registration
-// ("Failed to load plugins / HTML did not preload .../client.js").
-//
-// 0.1.7-rc.1 switched these to the <base href="./">-relative form
-// ("plugins/??pkg/client.js;rev=…", no leading slash), so the matcher — and
-// the boot-graph rewrite below — accept both shapes.
+// Legacy matcher used by rewriteBootPluginPreloads (absolute-server form);
+// assembleDocument now caches every resource and rewrites resource tags by
+// RESOURCE_TAG_RE/RESOURCE_ATTR_RE instead.
 const PLUGIN_REF_RE = /(src|href)="((?:\.\/)?\/?plugins\/[^"]+)"/g;
+// Relative shell-bundle imports (vendor chunks, lazy language files) that
+// must land in the local cache next to assets/index-*.js.
+const SHELL_IMPORT_RE = /\.\/((?:vendor|langs)\/[A-Za-z0-9_.-]+\.js)/g;
+const RESOURCE_TAG_RE = /<(?:script|link|img|source|audio|video|input|iframe)\b[^>]*>/gi;
+const RESOURCE_ATTR_RE = /\b(src|href)=(["'])([^"']*)\2/gi;
+const CACHE_FORMAT = "dsh03-v2";
+
+interface BootEntry {
+  id?: string;
+  url?: string;
+}
+
+interface BootBatch {
+  phase?: string;
+  url?: string;
+  entries?: string[];
+}
+
+interface BootManifest {
+  rev?: string;
+  entries?: BootEntry[];
+  batches?: BootBatch[];
+}
+
+interface AssemblyContext {
+  serverBase: string;
+  distRootPath: string;
+  asWebviewUri: (absPath: string) => string;
+  fetchImpl: typeof fetch;
+  cookie?: string;
+  done: Set<string>;
+  inFlight: Map<string, Promise<string>>;
+}
+
+function decodeAttr(value: string): string {
+  return String(value)
+    .replace(/&amp;/gi, "&")
+    .replace(/&#0*38;/g, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#0*34;/g, '"');
+}
+
+/** Normalize a document-relative resource reference, or null when external/empty. */
+function normalizeRef(raw: string): string | null {
+  let value = decodeAttr(raw).trim();
+  if (!value || value === "/" || value === "." || value === "./" || value === "#" || value.startsWith("#")) {
+    return null;
+  }
+  if (value.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(value)) return null;
+  value = value.replace(/^\.\//, "").replace(/^\//, "");
+  if (!value || value === ".") return null;
+  const sep = value.search(/[?#]/);
+  const pathPart = sep === -1 ? value : value.slice(0, sep);
+  const suffix = sep === -1 ? "" : value.slice(sep);
+  const normalized = path.posix.normalize(pathPart);
+  if (!normalized || normalized === "." || normalized === ".." || normalized.startsWith("../")) return null;
+  return normalized + suffix;
+}
+
+/** Deterministic cache path for a logical URL (query-form plugin batches are hashed). */
+function cachePathForUrl(clean: string): string {
+  const sep = clean.search(/[?#]/);
+  const pathOnly = sep === -1 ? clean : clean.slice(0, sep);
+  if (sep === -1) {
+    const rel = path.posix.normalize(clean);
+    if (!rel || rel === "." || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel)) {
+      throw new Error(`unsupported local resource path ${JSON.stringify(clean)}`);
+    }
+    return rel;
+  }
+  let ext = path.posix.extname(pathOnly);
+  if (!ext) {
+    if (clean.includes("/client.js")) ext = ".js";
+    else if (clean.includes(".css")) ext = ".css";
+    else ext = ".bin";
+  }
+  const digest = crypto.createHash("sha1").update(clean).digest("hex");
+  if (pathOnly.startsWith("plugins/")) return `plugins/${digest}${ext}`;
+  return `_query/${digest}${ext}`;
+}
+
+function localUriForRef(ctx: AssemblyContext, raw: string): string | null {
+  const clean = normalizeRef(raw);
+  if (!clean) return null;
+  return ctx.asWebviewUri(path.join(ctx.distRootPath, cachePathForUrl(clean)));
+}
+
+/** Collect local resource references from resource-bearing HTML tags. */
+function collectHtmlRefs(html: string): string[] {
+  const refs: string[] = [];
+  for (const tagMatch of html.matchAll(RESOURCE_TAG_RE)) {
+    for (const attrMatch of tagMatch[0].matchAll(RESOURCE_ATTR_RE)) {
+      const clean = normalizeRef(attrMatch[3]);
+      if (clean) refs.push(clean);
+    }
+  }
+  return [...new Set(refs)];
+}
+
+/** Rewrite resource-bearing HTML tag attributes from server URLs to local webview URIs. */
+function rewriteHtmlResourceRefs(html: string, ctx: AssemblyContext): string {
+  return html.replace(RESOURCE_TAG_RE, (tag) =>
+    tag.replace(RESOURCE_ATTR_RE, (whole, attr: string, quote: string, raw: string) => {
+      const local = localUriForRef(ctx, raw);
+      if (!local) return whole;
+      return `${attr}=${quote}${local}${quote}`;
+    })
+  );
+}
+
+/** Rewrite a boot manifest script's URLs to local webview URIs (or a legacy mapping). */
+function rewriteBootUrls(html: string, mapUrl: (raw: string) => string | null): string {
+  const m = html.match(BOOT_RE);
+  if (!m) return html;
+  let boot: BootManifest;
+  try {
+    boot = JSON.parse(m[1]) as BootManifest;
+  } catch {
+    return html;
+  }
+  const batchUrlByEntry = new Map<string, string>();
+  for (const batch of Array.isArray(boot.batches) ? boot.batches : []) {
+    if (typeof batch.url !== "string") continue;
+    for (const id of Array.isArray(batch.entries) ? batch.entries : []) batchUrlByEntry.set(id, batch.url);
+    const next = mapUrl(batch.url);
+    if (next) batch.url = next;
+  }
+  for (const entry of Array.isArray(boot.entries) ? boot.entries : []) {
+    if (typeof entry.url !== "string") continue;
+    const source = (entry.id ? batchUrlByEntry.get(entry.id) : undefined) ?? entry.url;
+    const next = mapUrl(source);
+    if (next) entry.url = next;
+  }
+  const nextBody = JSON.stringify(boot).replaceAll("<", "\\u003c");
+  return html.replace(BOOT_RE, (whole) => whole.replace(m[1], () => nextBody));
+}
+
+/** Legacy helper: rewrite boot graph URLs to absolute server URLs. */
+export function rewriteBootPluginUrls(html: string, serverBase: string): string {
+  return rewriteBootUrls(html, (raw) => {
+    const clean = normalizeRef(raw);
+    return clean ? `${serverBase}/${clean}` : null;
+  });
+}
 
 /**
  * Normalize one plugin reference ("plugins/??pkg/client.js&rev=…",
@@ -77,96 +218,14 @@ const PLUGIN_REF_RE = /(src|href)="((?:\.\/)?\/?plugins\/[^"]+)"/g;
  * anything else so callers can leave the original text untouched.
  */
 function serverPluginUrl(ref: string, serverBase: string): string | null {
-  const clean = ref.replace(/^\.\//, "").replace(/^\//, "");
-  return clean.startsWith("plugins/") ? `${serverBase}/${clean}` : null;
-}
-
-/**
- * Normalize an index asset reference ("./assets/x.js", "/assets/x.js",
- * "assets/x.js") to the server asset path "/assets/x.js". Returns null for
- * anything outside /assets or with ".." segments.
- */
-function serverAssetPath(ref: string): string | null {
-  const clean = ref.replace(/^\.\//, "");
-  if (!clean.startsWith("/")) return clean.startsWith("assets/") ? `/${clean}` : null;
-  if (!clean.startsWith("/assets/")) return null;
-  if (clean.split("/").some((seg) => seg === ".." || seg === ".")) return null;
-  return clean;
-}
-
-/**
- * Resolve one CSS url() reference against the CSS file's server path
- * ("/assets/x.css" -> dir "/assets"); Vite emits "./fonts/..." relative refs.
- * Returns the server asset path when the target stays inside /assets.
- */
-function resolveCssUrlRef(cssServerPath: string, ref: string): string | null {
-  if (ref.startsWith("data:") || ref.startsWith("http:") || ref.startsWith("https:")) return null;
-  const dir = cssServerPath.slice(0, cssServerPath.lastIndexOf("/"));
-  const abs = ref.startsWith("/") ? ref : `${dir}/${ref}`;
-  const parts: string[] = [];
-  for (const seg of abs.split("/")) {
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") {
-      if (parts.length === 0) return null; // escapes above the root
-      parts.pop();
-      continue;
-    }
-    parts.push(seg);
-  }
-  if (parts[0] !== "assets") return null; // css assets live under /assets
-  return `/${parts.join("/")}`;
-}
-
-/** Extract the boot manifest rev from index.html ("" when absent). */
-export function extractRev(html: string): string {
-  const m = html.match(REV_RE);
-  return m ? m[1] : "";
-}
-
-/**
- * Rewrite the boot graph's plugin URLs to absolute server URLs (F14).
- * Since 0.1.2-rc.1 the manifest also carries a `batches` array
- * ({phase, url: "/plugins/??...", ...}) whose urls need the same treatment;
- * 0.1.7-rc.1 makes every plugin URL <base>-relative ("plugins/??..."), so both
- * shapes are normalized here.
- */
-export function rewriteBootPluginUrls(html: string, serverBase: string): string {
-  const m = html.match(BOOT_RE);
-  if (!m) return html;
-  let graph: { entries?: { url?: string }[]; batches?: { url?: string }[] };
-  try {
-    graph = JSON.parse(m[1]);
-  } catch {
-    return html;
-  }
-  const absolutize = (url: string | undefined): string | undefined => {
-    if (typeof url !== "string") return undefined;
-    const plugin = serverPluginUrl(url, serverBase);
-    if (plugin) return plugin;
-    // Preserve the pre-0.1.7 behavior exactly: any other "/"-rooted server path
-    // in the graph was prefixed with the server base too. Returning undefined
-    // leaves the original value untouched.
-    return url.startsWith("/") ? `${serverBase}${url}` : undefined;
-  };
-  for (const entry of graph.entries ?? []) {
-    entry.url = absolutize(entry.url) ?? entry.url;
-  }
-  for (const batch of graph.batches ?? []) {
-    batch.url = absolutize(batch.url) ?? batch.url;
-  }
-  const next = JSON.stringify(graph).replaceAll("<", "\\u003c");
-  return html.replace(m[1], next);
+  const clean = normalizeRef(ref);
+  return clean && clean.startsWith("plugins/") ? `${serverBase}/${clean}` : null;
 }
 
 /**
  * Rewrite the boot-manifest preload script tags to absolute server URLs.
- * DSH (client-modules >= rc.8) injects blocking <script src="/plugins/...">
- * preloads for @deepseek-ai/dsh-client-modules and @deepseek-ai/dsh-client-runtime
- * before window.__DSH_BOOT__; like the JSON entries they must point at the
- * server or the webview origin lookup fails and the module-system queue stays
- * empty ("Failed to load plugins / HTML did not preload .../client.js").
- * 0.1.7-rc.1 emits them <base>-relative ("plugins/??..."), which is why the
- * matcher accepts both shapes.
+ * Kept for callers/tests that still need the pre-local-cache server form;
+ * assembleDocument itself rewrites these tags to local webview URIs.
  */
 export function rewriteBootPluginPreloads(html: string, serverBase: string): string {
   return html.replace(PLUGIN_REF_RE, (m, attr: string, url: string) => {
@@ -175,17 +234,117 @@ export function rewriteBootPluginPreloads(html: string, serverBase: string): str
   });
 }
 
+/** Extract the boot manifest rev from index.html ("" when absent). */
+export function extractRev(html: string): string {
+  const m = html.match(REV_RE);
+  return m ? m[1] : "";
+}
+
 function buildCsp(cspSource: string): string {
   return [
     "default-src 'none'",
     `script-src 'unsafe-inline' 'unsafe-eval' ${cspSource} http://127.0.0.1:* http://localhost:*`,
     `style-src 'unsafe-inline' ${cspSource}`,
-    `img-src ${cspSource} data: http://127.0.0.1:*`,
+    `img-src ${cspSource} data: blob: http://127.0.0.1:*`,
     `font-src ${cspSource} data:`,
     "connect-src 'none'",
     "frame-src 'none'",
     "worker-src 'none'",
   ].join("; ");
+}
+
+/**
+ * Fetch one local resource through the authenticated extension-host client and
+ * cache it. CSS url()s, webmanifest icons and shell-bundle relative imports are
+ * followed recursively so the webview never has to reach the server directly.
+ */
+async function ensureDownloaded(ctx: AssemblyContext, raw: string): Promise<string> {
+  const clean = normalizeRef(raw);
+  if (!clean) throw new Error(`unsupported local resource reference ${JSON.stringify(raw)}`);
+  if (ctx.done.has(clean)) {
+    const uri = localUriForRef(ctx, clean);
+    if (!uri) throw new Error(`unsupported local resource reference ${JSON.stringify(raw)}`);
+    return uri;
+  }
+  const existing = ctx.inFlight.get(clean);
+  if (existing) return existing;
+  const task = (async (): Promise<string> => {
+    const pathOnly = clean.split(/[?#]/)[0];
+    const rel = cachePathForUrl(clean);
+    const fsPath = path.join(ctx.distRootPath, rel);
+    fs.mkdirSync(path.dirname(fsPath), { recursive: true });
+    const headers: Record<string, string> = {};
+    if (ctx.cookie) headers.cookie = ctx.cookie;
+    const res = await ctx.fetchImpl(
+      `${ctx.serverBase}/${clean}`,
+      Object.keys(headers).length > 0 ? { headers } : undefined
+    );
+    if (!res.ok) throw new Error(`failed to fetch ${clean} (HTTP ${res.status})`);
+    const bytes = Buffer.from(await res.arrayBuffer());
+
+    if (pathOnly.endsWith(".css")) {
+      let text = bytes.toString("utf8");
+      let output = "";
+      let last = 0;
+      for (const match of text.matchAll(CSS_URL_RE)) {
+        const ref = match[1].trim();
+        if (!ref || ref.startsWith("#") || /^(?:data:|blob:|https?:|\/\/)/i.test(ref)) continue;
+        let resolved: string | null;
+        if (ref.startsWith("/")) {
+          resolved = normalizeRef(ref);
+        } else {
+          const dir = path.posix.dirname(pathOnly);
+          resolved = normalizeRef(path.posix.join(dir, ref.replace(/^\.\//, "")));
+        }
+        if (!resolved) continue;
+        const childUri = await ensureDownloaded(ctx, resolved);
+        const idx = match.index ?? 0;
+        output += text.slice(last, idx) + `url(${childUri})`;
+        last = idx + match[0].length;
+      }
+      if (last > 0) {
+        output += text.slice(last);
+        text = output;
+      }
+      fs.writeFileSync(fsPath, text, "utf8");
+    } else if (pathOnly.endsWith(".webmanifest")) {
+      try {
+        const manifest = JSON.parse(bytes.toString("utf8")) as { icons?: { src?: unknown }[] };
+        for (const icon of Array.isArray(manifest.icons) ? manifest.icons : []) {
+          if (typeof icon.src !== "string") continue;
+          const cleanIcon = normalizeRef(icon.src);
+          if (!cleanIcon) continue;
+          icon.src = await ensureDownloaded(ctx, cleanIcon);
+        }
+        fs.writeFileSync(fsPath, JSON.stringify(manifest, null, 2), "utf8");
+      } catch {
+        fs.writeFileSync(fsPath, bytes);
+      }
+    } else {
+      fs.writeFileSync(fsPath, bytes);
+      if (/\/(?:index-[\w.-]+\.js)$/.test(`/${pathOnly}`)) {
+        // Shell bundle: its relative vendor/language imports must exist in the
+        // local tree too. Their specifiers resolve against the cached bundle.
+        const text = bytes.toString("utf8");
+        const dir = path.posix.dirname(pathOnly);
+        for (const match of text.matchAll(SHELL_IMPORT_RE)) {
+          const resolved = normalizeRef(path.posix.join(dir, match[1]));
+          if (resolved) await ensureDownloaded(ctx, resolved);
+        }
+      }
+    }
+
+    ctx.done.add(clean);
+    const uri = localUriForRef(ctx, clean);
+    if (!uri) throw new Error(`unsupported local resource reference ${JSON.stringify(raw)}`);
+    return uri;
+  })();
+  ctx.inFlight.set(clean, task);
+  try {
+    return await task;
+  } finally {
+    ctx.inFlight.delete(clean);
+  }
 }
 
 /**
@@ -197,9 +356,8 @@ function buildCsp(cspSource: string): string {
 let distDownloadInFlight: Promise<void> | undefined;
 
 /**
- * Fetch + cache the dist tree, then assemble the webview document.
- * Caching key: the boot manifest rev — a DSH upgrade (new rev) triggers a
- * fresh download; an unchanged rev reuses the cached tree.
+ * Fetch + cache the dist and plugin batches, then assemble the webview document.
+ * Caching key: cache format + boot manifest rev.
  */
 export async function assembleDocument(opts: AssembleOptions): Promise<Assembled> {
   const { serverBase, distRootPath, asWebviewUri, bridgeClientJs, cspSource, themeDark, chromeHtml, log } = opts;
@@ -214,20 +372,69 @@ export async function assembleDocument(opts: AssembleOptions): Promise<Assembled
   const indexRes = await doFetch(serverBase + "/");
   if (!indexRes.ok) throw new Error(`failed to fetch ${serverBase}/ (HTTP ${indexRes.status})`);
   const indexHtml = await indexRes.text();
-  const rev = extractRev(indexHtml);
+
+  const bootMatch = indexHtml.match(BOOT_RE);
+  let boot: BootManifest | null = null;
+  if (bootMatch) {
+    try {
+      boot = JSON.parse(bootMatch[1]) as BootManifest;
+    } catch {
+      boot = null;
+    }
+  }
+  const rev = (boot && typeof boot.rev === "string" ? boot.rev : "") || extractRev(indexHtml);
+  const cacheKey = `${CACHE_FORMAT}:${rev}`;
+
+  // Collect all direct resources needed from the boot graph and HTML. Plugin
+  // batches are query-form URLs; the cache path hashes them deterministically.
+  const needed = new Set<string>();
+  const batchUrlByEntry = new Map<string, string>();
+  if (boot) {
+    for (const batch of Array.isArray(boot.batches) ? boot.batches : []) {
+      if (typeof batch.url !== "string") continue;
+      const clean = normalizeRef(batch.url);
+      if (clean) needed.add(clean);
+      for (const id of Array.isArray(batch.entries) ? batch.entries : []) batchUrlByEntry.set(id, batch.url);
+    }
+    for (const entry of Array.isArray(boot.entries) ? boot.entries : []) {
+      if (typeof entry.url !== "string") continue;
+      const source = (entry.id ? batchUrlByEntry.get(entry.id) : undefined) ?? entry.url;
+      const clean = normalizeRef(source);
+      if (clean) needed.add(clean);
+    }
+  }
+  for (const clean of collectHtmlRefs(indexHtml)) needed.add(clean);
 
   const revFile = path.join(distRootPath, "rev.txt");
   const cached = fs.existsSync(revFile) ? fs.readFileSync(revFile, "utf8") : "";
+  const cacheComplete =
+    cached === cacheKey &&
+    [...needed].every((clean) => {
+      try {
+        return fs.existsSync(path.join(distRootPath, cachePathForUrl(clean)));
+      } catch {
+        return false;
+      }
+    });
+  const ctx: AssemblyContext = {
+    serverBase,
+    distRootPath,
+    asWebviewUri,
+    fetchImpl,
+    cookie,
+    done: new Set(),
+    inFlight: new Map(),
+  };
   let downloaded = false;
 
-  if (cached !== rev) {
+  if (!cacheComplete) {
     if (!distDownloadInFlight) {
       distDownloadInFlight = (async () => {
-        logf(`dist rev changed (${cached || "none"} -> ${rev}); re-downloading`);
+        logf(`dist rev changed (${cached || "none"} -> ${cacheKey}); re-downloading`);
         fs.rmSync(distRootPath, { recursive: true, force: true });
         fs.mkdirSync(distRootPath, { recursive: true });
-        await downloadTree(serverBase, distRootPath, indexHtml, asWebviewUri, doFetch, logf);
-        fs.writeFileSync(revFile, rev);
+        for (const clean of needed) await ensureDownloaded(ctx, clean);
+        fs.writeFileSync(revFile, cacheKey);
       })().finally(() => {
         distDownloadInFlight = undefined;
       });
@@ -235,21 +442,17 @@ export async function assembleDocument(opts: AssembleOptions): Promise<Assembled
     // Concurrent callers wait for the shared download instead of racing it.
     await distDownloadInFlight;
     downloaded = true;
+  } else {
+    logf(`reusing cached dist ${cacheKey}`);
   }
 
+  const mapToLocal = (raw: string): string | null => localUriForRef(ctx, raw);
   let html = indexHtml;
-  // Asset refs (module script, modulepreload, stylesheets): local webview
-  // URIs, whether the dist wrote "/assets/x" (pre-0.1.2) or "./assets/x" with
-  // <base href="/"> (0.1.2+). The local tree also serves the <base>-relative
-  // refs as webview resources.
-  html = html.replace(ASSET_REF_RE, (m, attr: string, ref: string) => {
-    const srv = serverAssetPath(ref);
-    if (!srv) return m;
-    return `${attr}="${asWebviewUri(path.join(distRootPath, srv))}"`;
-  });
-  html = html.replace(SERVER_STATIC_RE, (_m, attr: string, name: string) => `${attr}="${serverBase}/${name}"`);
-  html = rewriteBootPluginUrls(html, serverBase);
-  html = rewriteBootPluginPreloads(html, serverBase);
+  // DSH's client resolves relative API/WebSocket URLs against document.baseURI.
+  // Point it at "/" so those become /api/... paths that the bridge relays.
+  html = html.replace(/<base\b[^>]*>/gi, "");
+  html = rewriteHtmlResourceRefs(html, ctx);
+  html = rewriteBootUrls(html, mapToLocal);
 
   const bootScript =
     `<script>window.__DSH_BRIDGE__ = ${JSON.stringify({ serverBase, ...(themeDark !== undefined ? { dark: themeDark } : {}) })}<\/script>` +
@@ -258,66 +461,13 @@ export async function assembleDocument(opts: AssembleOptions): Promise<Assembled
       : "") +
     `<script>${bridgeClientJs}<\/script>`;
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${buildCsp(cspSource)}">`;
-  // Attribute-tolerant head injection (DSH's <head> may gain attributes later).
-  html = html.replace(/<head\b[^>]*>/i, (m) => `${m}${cspMeta}${bootScript}`);
+  const headInjection = `${cspMeta}<base href="/">${bootScript}`;
+  if (/<head\b[^>]*>/i.test(html)) {
+    html = html.replace(/<head\b[^>]*>/i, (open) => `${open}${headInjection}`);
+  } else {
+    html = headInjection + html;
+  }
   if (chromeHtml) html = html.replace("</body>", `${chromeHtml}</body>`);
 
   return { html, distRev: rev, downloaded };
-}
-
-/**
- * Download the /assets tree, rewriting CSS url() references (absolute
- * "/assets/..." pre-0.1.2, relative "./fonts/..." since 0.1.2) to local
- * webview URIs. `fetchOne` already carries the session cookie when one exists.
- */
-async function downloadTree(
-  serverBase: string,
-  distRootPath: string,
-  indexHtml: string,
-  asWebviewUri: (absPath: string) => string,
-  fetchOne: (url: string) => Promise<Response>,
-  log: (msg: string) => void
-): Promise<void> {
-  const queue: string[] = [];
-  const seen = new Set<string>();
-  for (const m of indexHtml.matchAll(ASSET_REF_RE)) {
-    const srv = serverAssetPath(m[2]);
-    if (srv) queue.push(srv);
-  }
-
-  while (queue.length > 0) {
-    const url = queue.shift()!;
-    if (seen.has(url)) continue;
-    seen.add(url);
-    if (!url.startsWith("/assets/") || url.includes("..")) {
-      log(`skip suspicious asset url ${url}`);
-      continue;
-    }
-    const fsPath = path.join(distRootPath, url);
-    fs.mkdirSync(path.dirname(fsPath), { recursive: true });
-    const res = await fetchOne(serverBase + url);
-    if (!res.ok) {
-      log(`skip ${url} (HTTP ${res.status})`);
-      continue;
-    }
-    const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(fsPath, buf);
-
-    if (url.endsWith(".css")) {
-      let text = buf.toString("utf8");
-      let rewritten = false;
-      text = text.replace(CSS_URL_RE, (m, ref: string) => {
-        const asset = resolveCssUrlRef(url, ref.trim());
-        if (!asset) return m; // data:/http: or outside /assets — leave untouched
-        rewritten = true;
-        queue.push(asset); // ensure the font/image is downloaded too
-        return `url(${asWebviewUri(path.join(distRootPath, asset))})`;
-      });
-      if (rewritten) fs.writeFileSync(fsPath, text);
-    } else if (/\/index-[\w-]+\.js$/.test(url)) {
-      // Shell bundle: its relative imports must exist in the local tree.
-      const text = buf.toString("utf8");
-      for (const m of text.matchAll(SHELL_IMPORT_RE)) queue.push("/assets/" + m[1]);
-    }
-  }
 }

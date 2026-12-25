@@ -32,12 +32,18 @@ export async function relayHttp(
   fetchImpl: typeof fetch = fetch,
   cookie?: string
 ): Promise<HttpResponseMsg> {
+  const headers: Record<string, string> = { ...(msg.headers ?? {}) };
+  // The minted browser-session cookie is authoritative; never let a stale
+  // webview-supplied Cookie (any casing) shadow it.
+  if (cookie) {
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "cookie") delete headers[key];
+    }
+    headers.cookie = cookie;
+  }
   const res = await fetchImpl(serverBase + msg.url, {
     method: msg.method,
-    headers: {
-      ...msg.headers,
-      ...(cookie && !msg.headers?.cookie ? { cookie } : {}),
-    },
+    headers,
     body: msg.body as never, // bridge boundary: string | ArrayBuffer
   });
   const buf = await res.arrayBuffer();

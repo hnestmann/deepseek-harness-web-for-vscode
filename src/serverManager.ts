@@ -46,6 +46,8 @@ export interface StartOptions {
   readyTimeoutMs?: number;
   /** Explicit binary path, bypasses resolution. */
   dshBin?: string;
+  /** Extra authorities accepted by dsh's /api Host fence (--trusted-host). */
+  trustedHosts?: string[];
   /** Extra args appended after `web --port 0`. */
   extraArgs?: string[];
 }
@@ -467,6 +469,10 @@ export class DshServerManager extends EventEmitter {
     const noOpenProbe = probeNoOpenSupport(bin);
     const passNoOpen = noOpenProbe ?? shouldPassNoOpen(version ?? undefined);
     if (passNoOpen) args.push("--no-open");
+    // Proxied hosts (code-server's /proxy/<port>/) present their own Host
+    // header to dsh; whitelist it so the /api trust fence does not answer 403.
+    const trustedHosts = Array.isArray(opts.trustedHosts) ? opts.trustedHosts.filter(Boolean) : [];
+    for (const host of trustedHosts) args.push("--trusted-host", String(host));
     args.push(...(opts.extraArgs ?? []));
 
     const child = spawn(bin, args, {

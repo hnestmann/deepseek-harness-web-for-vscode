@@ -205,6 +205,28 @@ test("start() omits --no-open when the live web --help does not support it", asy
   await exited;
 });
 
+test("start() passes --trusted-host for each supplied public authority", async (t) => {
+  const dir = tmpdir(t);
+  const argsFile = path.join(dir, "args.json");
+  const bin = fakeDsh(dir, { helpNoOpen: true, recordArgs: argsFile });
+  const manager = new DshServerManager();
+  const url = await manager.start({
+    dshBin: bin,
+    cwd: dir,
+    trustedHosts: ["code.example.com", "", "other.example.com:8443"],
+  });
+  assert.equal(url, "http://127.0.0.1:34567");
+  const spawned = JSON.parse(fs.readFileSync(argsFile, "utf8"));
+  const trusted = [];
+  for (let i = 0; i < spawned.length; i++) {
+    if (spawned[i] === "--trusted-host") trusted.push(spawned[i + 1]);
+  }
+  assert.deepEqual(trusted, ["code.example.com", "other.example.com:8443"]);
+  const exited = new Promise((r) => manager.once("exit", r));
+  manager.stop();
+  await exited;
+});
+
 test("start() is idempotent when already ready", async (t) => {
   const dir = tmpdir(t);
   const bin = fakeDsh(dir);

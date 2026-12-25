@@ -1,5 +1,9 @@
 # Bugfix — 适配 dsh 0.1.7-rc.1：插件 URL 改为 `<base>` 相对形式导致 "HTML did not preload"
 
+> 后续变更（2026-12-25）：为支持 code-server / 路径代理，插件批次、manifest 与 favicon 改为全部缓存为本地
+> webview URI，不再在组装结果中指向 `serverBase`；见
+> [20261225-code-server-trusted-host](../20261225-code-server-trusted-host/record.md)。
+
 **日期**: 2026-09-24 ｜ **影响**: 扩展 v0.3.5（dsh ≥ 0.1.7-rc.1 时内嵌面板插件全挂）
 **环境**: 全局 `dsh@0.1.7-rc.1`（0.1.5-rc.2 升级而来）
 **来源**: 用户报告面板显示 `HARNESS / Failed to load plugins / client-modules: HTML did not preload @deepseek-ai/dsh-client-modules/client.js`

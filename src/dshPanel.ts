@@ -6,7 +6,7 @@ import * as vscode from "vscode";
 import { DshServerManager, type ServerInfo } from "./serverManager.js";
 import { assembleDocument } from "./documentAssembly.js";
 import { BridgeHost } from "./bridgeHost.js";
-import { workspaceRoot } from "./commands.js";
+import { startServer, workspaceRoot } from "./commands.js";
 import { t, langCode } from "./i18n.js";
 
 const DIST_DIR_NAME = "dsh-dist";
@@ -149,7 +149,7 @@ export class DshPanel {
     panel.webview.onDidReceiveMessage((msg) => {
       const m = msg as { type?: string };
       if (m.type === "start") {
-        void this.manager.start({ cwd: workspaceRoot() }).catch(() => {
+        void startServer(this.manager, { cwd: workspaceRoot() }).catch(() => {
           /* state machine drives the overlay */
         });
       } else if (m.type === "stop") {

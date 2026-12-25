@@ -1,12 +1,49 @@
 // Command wiring for the extension lifecycle (T3).
 import * as os from "node:os";
 import * as vscode from "vscode";
-import { DshServerManager } from "./serverManager.js";
+import { DshServerManager, type StartOptions } from "./serverManager.js";
 import { t } from "./i18n.js";
 
 /** The first workspace folder, or the OS home when no folder is open. */
 export function workspaceRoot(): string {
   return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir();
+}
+
+/**
+ * Public authority the browser leg will use to reach dsh web. Behind
+ * code-server's /proxy/<port>/ path proxy, dsh sees the code-server Host
+ * (e.g. code.example.com) and rejects it with 403 "forbidden" unless it was
+ * started with --trusted-host <that-host>. asExternalUri asks the workbench
+ * what public URI a local host:port maps to.
+ */
+export async function externalTrustedHosts(): Promise<string[]> {
+  try {
+    const ext = await vscode.env.asExternalUri(vscode.Uri.parse("http://127.0.0.1:0"));
+    if (!ext || !ext.authority) return [];
+    const url = new URL(`${ext.scheme}://${ext.authority}`);
+    if (
+      url.hostname === "127.0.0.1" ||
+      url.hostname === "localhost" ||
+      url.hostname === "[::1]" ||
+      url.hostname === "::1"
+    ) {
+      return [];
+    }
+    return [url.host];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Start dsh with every public authority the workbench maps this extension's
+ * traffic to. Local/desktop VS Code maps to loopback, which dsh already
+ * trusts, so this only adds --trusted-host on proxied hosts such as
+ * code-server.
+ */
+export async function startServer(manager: DshServerManager, opts: StartOptions = {}): Promise<string> {
+  const trustedHosts = opts.trustedHosts ?? (await externalTrustedHosts());
+  return manager.start({ ...opts, trustedHosts });
 }
 
 export function registerCommands(
@@ -17,7 +54,7 @@ export function registerCommands(
   context.subscriptions.push(
     vscode.commands.registerCommand("deepseek-harness-for-vscode.start", async () => {
       try {
-        const url = await manager.start({ cwd: workspaceRoot() });
+        const url = await startServer(manager, { cwd: workspaceRoot() });
         revealPanel();
         vscode.window.showInformationMessage(`DeepSeek Harness ready at ${url}`);
       } catch (err) {
@@ -37,7 +74,13 @@ export function registerCommands(
         vscode.window.showWarningMessage(t("command.notRunning"));
         return;
       }
-      await vscode.env.openExternal(vscode.Uri.parse(url));
+      let target = vscode.Uri.parse(url);
+      try {
+        target = await vscode.env.asExternalUri(target);
+      } catch {
+        /* fall back to the local URL */
+      }
+      await vscode.env.openExternal(target);
     }),
     vscode.commands.registerCommand("deepseek-harness-for-vscode.openPanel", () => {
       revealPanel();

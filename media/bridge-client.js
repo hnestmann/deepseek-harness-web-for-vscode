@@ -41,9 +41,11 @@
     vscode.postMessage(msg);
   }
 
+  var documentBase = function () { return document.baseURI || location.href; };
+
   function isSameOrigin(urlStr) {
     try {
-      return new URL(urlStr, location.href).origin === location.origin;
+      return new URL(urlStr, documentBase()).origin === location.origin;
     } catch (_e) {
       return false;
     }
@@ -93,7 +95,7 @@
     var urlStr = toUrlString(input);
     if (!isSameOrigin(urlStr)) return nativeFetch(input, init);
 
-    var url = new URL(urlStr, location.href);
+    var url = new URL(urlStr, documentBase());
     var method = (init && init.method) || (input && input.method) || "GET";
     var headers = init && init.headers ? normalizeHeaders(init.headers) : undefined;
     var body = init && init.body != null ? normalizeBody(init.body) : undefined;
@@ -144,15 +146,25 @@
     this._id = nextId++;
     this._listeners = { open: [], message: [], close: [], error: [] };
     sockets.push(this);
-    var parsed = new URL(url);
+    var parsed = new URL(url, documentBase());
     post({ type: "ws-open", id: this._id, path: parsed.pathname + parsed.search });
   }
   BridgeWebSocket.CONNECTING = 0;
   BridgeWebSocket.OPEN = 1;
   BridgeWebSocket.CLOSING = 2;
   BridgeWebSocket.CLOSED = 3;
-  BridgeWebSocket.prototype.addEventListener = function (type, fn) {
-    if (this._listeners[type]) this._listeners[type].push(fn);
+  BridgeWebSocket.prototype.addEventListener = function (type, fn, options) {
+    if (!this._listeners[type]) return;
+    if (options && options.once) {
+      var self = this;
+      var wrapped = function (event) {
+        self.removeEventListener(type, wrapped);
+        fn(event);
+      };
+      this._listeners[type].push(wrapped);
+    } else {
+      this._listeners[type].push(fn);
+    }
   };
   BridgeWebSocket.prototype.removeEventListener = function (type, fn) {
     if (!this._listeners[type]) return;
@@ -226,8 +238,14 @@
       case "ws-open-res": {
         var wsOpen = findSocket(msg.id);
         if (!wsOpen) break;
-        wsOpen.readyState = BridgeWebSocket.OPEN;
-        wsOpen._fire("open", {});
+        if (msg.ok === false) {
+          wsOpen.readyState = BridgeWebSocket.CLOSED;
+          wsOpen._fire("error", {});
+          wsOpen._fire("close", { code: 1006, reason: "connect failed" });
+        } else {
+          wsOpen.readyState = BridgeWebSocket.OPEN;
+          wsOpen._fire("open", {});
+        }
         break;
       }
       case "ws-frame": {
