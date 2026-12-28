@@ -42,7 +42,7 @@ export interface StartOptions {
   cwd?: string;
   /** Override for $DSH_HOME (isolation mode; MVP shares ~/.dsh by default). */
   dshHome?: string;
-  /** Ready timeout in ms (default 10s). */
+  /** Ready timeout in ms (default 60s). */
   readyTimeoutMs?: number;
   /** Explicit binary path, bypasses resolution. */
   dshBin?: string;
@@ -70,7 +70,10 @@ export interface SessionSummary {
 // -> 303 + Set-Cookie); the manager must keep it for the exchange, while the
 // exposed base URL stays token-free.
 const URL_LINE_RE = /dsh web: (http:\/\/127\.0\.0\.1:\d+)(\/\?[^\s]+)?/;
-const DEFAULT_READY_TIMEOUT_MS = 10_000;
+// dsh web takes ~10.4–12.9s to print its ready line on a headless code-server
+// (measured 2026-12-28, dsh 0.3.0-rc.4, with and without an isolated DSH_HOME),
+// so the old 10s default raced the ready line and failed intermittently.
+const DEFAULT_READY_TIMEOUT_MS = 60_000;
 const SIGKILL_GRACE_MS = 6_000;
 // dsh < 0.1.2-rc.1 speaks the pre-Typert RPC surface (dot methods, no browser
 // cookie auth); 0.1.2-rc.1 reworked both, so older CLIs are unsupported.
